@@ -21,6 +21,7 @@ class Settings(BaseSettings):
     APP_VERSION: str = "1.0.0"
     DEBUG: bool = False
     LOG_LEVEL: str = "INFO"
+    WS_BASE_URL: str | None = None
 
     # ── external integrations ────────────────────────────────────────────────
     GEMINI_API_KEY: str = Field(default="")

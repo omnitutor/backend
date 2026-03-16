@@ -27,8 +27,14 @@ async def create_session(
     _ = await provider.start_session(config)
     
     # Construct WebSocket URL
-    base_url = str(request.base_url).replace("http://", "ws://").replace("https://", "wss://")
-    ws_url = f"{base_url}api/v1/ws/session/{session.id}"
+    from app.config import get_settings
+    settings = get_settings()
+    
+    if settings.WS_BASE_URL:
+        ws_url = f"{settings.WS_BASE_URL.rstrip('/')}/api/v1/ws/session/{session.id}"
+    else:
+        base_url = str(request.base_url).replace("http://", "ws://").replace("https://", "wss://")
+        ws_url = f"{base_url}api/v1/ws/session/{session.id}"
     
     return {
         "id": str(session.id),
