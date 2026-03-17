@@ -21,7 +21,7 @@ class SessionState(str, Enum):
     ENDED = "ended"
 
 class Session:
-    def __init__(self, user_id: UUID, config: SessionConfig):
+    def __init__(self, user_id: str, config: SessionConfig):
         self.id = uuid4()
         self.user_id = user_id
         self.config = config
@@ -47,14 +47,14 @@ class SessionManager:
         # In memory state store.
         self.sessions: dict[UUID, Session] = {}
         
-    async def create_session(self, user_id: UUID, config: SessionConfig, db: Optional[SupabaseService] = None) -> Session:
+    async def create_session(self, user_id: str, config: SessionConfig, db: Optional[SupabaseService] = None) -> Session:
         session = Session(user_id=user_id, config=config)
         self.sessions[session.id] = session
         
         if db:
             await db.create_session(
                 session_id=session.id,
-                user_id=user_id,
+                user_id=str(user_id),
                 subject=config.subject,
                 platform=config.platform
             )

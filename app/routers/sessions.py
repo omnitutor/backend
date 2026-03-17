@@ -1,13 +1,23 @@
 import uuid
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request, WebSocket
 from typing import Annotated, List
 
 from app.models.schemas import SessionConfig, SessionSummary, CreativeSummary
-from app.core.interfaces import AIProvider
+from app.core.interfaces import AIProvider, TranslationService, EmotionDetector, VisionAnalyzer
 from app.services.session_manager import SessionManager, Session
 from app.services.summary_generator import CreativeSummaryGenerator
 from app.services.database import SupabaseService
-from app.dependencies import get_ai_provider, get_session_manager, get_summary_generator, get_supabase_service
+from app.dependencies import (
+    get_ai_provider,
+    get_session_manager,
+    get_summary_generator,
+    get_supabase_service,
+    get_translation_service,
+    get_emotion_detector,
+    get_vision_analyzer,
+)
+from app.services.meet_bot import launch_meet_bot_for_session
+from app.routers.websocket import session_websocket_core
 
 router = APIRouter(prefix="/sessions", tags=["sessions"])
 
@@ -22,9 +32,13 @@ async def create_session(
 ):
     """Create a new session, return ID, state, and WebSocket URL."""
     session = await manager.create_session(config.user_id, config, db=db)
-    
-    # Provider initialization
+
+    # Provider initialization (internal AI session for WS stack)
     _ = await provider.start_session(config)
+
+    # Launch Meet bot asynchronously if this is a Meet-based session with a link.
+    if (config.platform or "meet") == "meet" and config.meeting_link:
+        launch_meet_bot_for_session(session.id, config, manager, db=db)
     
     # Construct WebSocket URL
     from app.config import get_settings
@@ -36,11 +50,40 @@ async def create_session(
         base_url = str(request.base_url).replace("http://", "ws://").replace("https://", "wss://")
         ws_url = f"{base_url}api/v1/ws/session/{session.id}"
     
+    # Externally we surface a more user-friendly "starting" state while
+    # the Meet bot and WS stack are coming online.
     return {
         "id": str(session.id),
-        "state": session.state,
+        "state": "starting",
         "ws_url": ws_url
     }
+
+
+@router.websocket("/{session_id}/ws")
+async def session_websocket_via_sessions(
+    websocket: WebSocket,
+    session_id: str,
+    provider: Annotated[AIProvider, Depends(get_ai_provider)],
+    manager: Annotated[SessionManager, Depends(get_session_manager)],
+    translation_svc: Annotated[TranslationService, Depends(get_translation_service)],
+    emotion_det: Annotated[EmotionDetector, Depends(get_emotion_detector)],
+    vision_analyzer: Annotated[VisionAnalyzer, Depends(get_vision_analyzer)],
+    db: Annotated[SupabaseService, Depends(get_supabase_service)],
+):
+    """
+    WebSocket entrypoint mounted under /api/v1/sessions/{id}/ws to match
+    the API contract expected by clients.
+    """
+    await session_websocket_core(
+        websocket=websocket,
+        session_id=session_id,
+        provider=provider,
+        manager=manager,
+        translation_svc=translation_svc,
+        emotion_det=emotion_det,
+        vision_analyzer=vision_analyzer,
+        db=db,
+    )
 
 
 @router.get("/{session_id}")

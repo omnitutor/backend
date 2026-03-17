@@ -8,6 +8,8 @@ from fastapi.middleware.cors import CORSMiddleware
 from app.routers.health import router as health_router
 from app.routers.sessions import router as sessions_router
 from app.routers.websocket import router as ws_router
+from app.routers.users import router as users_router
+from app.routers.navigator import router as navigator_router
 
 # Configuration and Middleware
 from app.config import get_settings
@@ -57,6 +59,8 @@ def create_app() -> FastAPI:
     app.include_router(health_router, prefix="/api/v1")
     app.include_router(sessions_router, prefix="/api/v1")
     app.include_router(ws_router, prefix="/api/v1")
+    app.include_router(users_router, prefix="/api/v1")
+    app.include_router(navigator_router, prefix="/api/v1")
 
     return app
 

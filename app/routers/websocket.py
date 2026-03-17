@@ -19,22 +19,22 @@ logger = structlog.get_logger(__name__)
 router = APIRouter(prefix="/ws", tags=["websocket"])
 
 
-@router.websocket("/session/{session_id}")
-async def session_websocket(
+async def session_websocket_core(
     websocket: WebSocket, 
     session_id: str,
-    provider: Annotated[AIProvider, Depends(get_ai_provider)],
-    manager: Annotated[SessionManager, Depends(get_session_manager)],
-    translation_svc: Annotated[TranslationService, Depends(get_translation_service)],
-    emotion_det: Annotated[EmotionDetector, Depends(get_emotion_detector)],
-    vision_analyzer: Annotated[VisionAnalyzer, Depends(get_vision_analyzer)],
-    db: Annotated[SupabaseService, Depends(get_supabase_service)]
+    provider: AIProvider,
+    manager: SessionManager,
+    translation_svc: TranslationService,
+    emotion_det: EmotionDetector,
+    vision_analyzer: VisionAnalyzer,
+    db: SupabaseService,
 ):
     """
-    Bidirectional WebSocket endpoint for real-time audio and events.
-    Protocol supports JSON control messages + binary audio frames.
+    Core bidirectional WebSocket handler for real-time audio and events.
+    This function is shared by both the legacy /ws/session/{id} endpoint
+    and the newer /sessions/{id}/ws endpoint exposed via the sessions router.
     """
-    
+
     try:
         session_uuid = uuid.UUID(session_id)
         # Advance state. In production, we ensure we don't connect a closed session
@@ -57,10 +57,18 @@ async def session_websocket(
     
     # Store provider's internal session ID references
     gemini_session_id: Optional[str] = None
-    
+
+    # Conversation / translation state
+    current_language: str = session.config.language
+    target_language: Optional[str] = session.config.target_language
+    mic_on: bool = True
+    speaking: bool = False
+    listening: bool = True
+    barge_in_active: bool = False
+
     # We will use an asyncio.Queue to ferry audio yielded by the AIProvider back to the client
     audio_queue: asyncio.Queue[bytes] = asyncio.Queue()
-    
+
     # Event tracking cancellation
     shutdown_event = asyncio.Event()
 
@@ -72,8 +80,16 @@ async def session_websocket(
                 # We can receive either JSON strings or raw binary PCM
                 message = await websocket.receive()
                 
+                if message.get("type") == "websocket.disconnect":
+                    logger.info("Client disconnected WS protocol", session_id=session_id)
+                    shutdown_event.set()
+                    break
+
                 if "bytes" in message:
                     # Raw PCM audio frame
+                    if not mic_on:
+                        continue
+
                     if gemini_session_id:
                         # Feed the audio stream directly to the provider. 
                         async for response in provider.send_audio(gemini_session_id, message["bytes"]):
@@ -111,6 +127,8 @@ async def session_websocket(
                             gemini_session_id = await provider.start_session(config)
                             
                         elif msg_type == "audio":
+                            if not mic_on:
+                                continue
                             if gemini_session_id:
                                 raw_audio = base64.b64decode(data["data"])
                                 async for response in provider.send_audio(gemini_session_id, raw_audio):
@@ -126,13 +144,16 @@ async def session_websocket(
                                         )
                                 asyncio.create_task(detect_emotion(raw_audio))
                                     
-                        elif msg_type == "interrupt":
+                        elif msg_type == "interrupt" or msg_type == "barge_in":
                             if gemini_session_id:
                                 await provider.interrupt(gemini_session_id)
                                 import time
+                                barge_in_active_local = True
                                 await websocket.send_json({
-                                    "type": "barge_in", 
-                                    "timestamp": int(time.time() * 1000)
+                                    "type": "state",
+                                    "speaking": False,
+                                    "listening": True,
+                                    "barge_in": True
                                 })
                                 
                         elif msg_type == "frame":
@@ -149,6 +170,37 @@ async def session_websocket(
                                     "highlights": v_result.objects_detected
                                 })
                                 
+                        elif msg_type == "mic_on":
+                            mic_on = True
+                            listening = True
+                            await websocket.send_json({
+                                "type": "state",
+                                "speaking": speaking,
+                                "listening": listening,
+                                "barge_in": barge_in_active
+                            })
+
+                        elif msg_type == "mic_off":
+                            mic_on = False
+                            listening = False
+                            await websocket.send_json({
+                                "type": "state",
+                                "speaking": False,
+                                "listening": listening,
+                                "barge_in": barge_in_active
+                            })
+
+                        elif msg_type == "set_language":
+                            new_lang = data.get("language")
+                            if isinstance(new_lang, str):
+                                current_language = new_lang
+                            await websocket.send_json({
+                                "type": "state",
+                                "speaking": speaking,
+                                "listening": listening,
+                                "barge_in": barge_in_active
+                            })
+
                         elif msg_type == "end":
                             shutdown_event.set()
                             
@@ -178,22 +230,22 @@ async def session_websocket(
 
     # --- 2. SENDER TASK ---
     async def sender_task():
-        try:
-            while not shutdown_event.is_set():
+        while not shutdown_event.is_set():
+            try:
                 chunk = await asyncio.wait_for(audio_queue.get(), timeout=1.0)
                 # Send the Gemini output audio as base64 JSON as per protocol requirements,
-                # (Or we could send raw bytes `await websocket.send_bytes(chunk)`)
                 await websocket.send_json({
                     "type": "audio",
                     "data": base64.b64encode(chunk).decode("utf-8")
                 })
-        except asyncio.TimeoutError:
-             pass # Loop back to check shutdown_event
-        except Exception as e:
-             if not shutdown_event.is_set():
-                 logger.exception("Sender task error", error=str(e))
+            except asyncio.TimeoutError:
+                continue
+            except Exception as e:
+                if not shutdown_event.is_set():
+                    logger.exception("Sender task error", error=str(e))
+                break
 
-    # --- 3. HEALTH EMITTER TASK ---
+    # --- 3. HEALTH + STATE EMITTER TASK ---
     async def health_task():
         try:
             while not shutdown_event.is_set():
@@ -201,17 +253,28 @@ async def session_websocket(
                 
                 # Retrieve specific Gemini latency if session started
                 latency = 0
+                gemini_status = "idle"
                 if gemini_session_id:
                     # Specific to GeminiLiveProvider but via interface if cast
                     if hasattr(provider, "get_latency"):
                         latency = provider.get_latency(gemini_session_id)
+                    gemini_status = "ok"
                         
                 await websocket.send_json({
                     "type": "health",
                     "latency_ms": int(latency),
                     "vision_fps": 1, # placeholder
                     "audio_sync": "good",
-                    "emotion_state": "analyzing"
+                    "emotion_state": "analyzing",
+                    "gemini_status": gemini_status
+                })
+
+                # Emit current conversational state snapshot expected by HUD/Studio
+                await websocket.send_json({
+                    "type": "state",
+                    "speaking": speaking,
+                    "listening": listening,
+                    "barge_in": barge_in_active
                 })
         except Exception as e:
             if not shutdown_event.is_set():
@@ -256,6 +319,32 @@ async def session_websocket(
                 logger.error("Cleanup error", error=str(e))
                 
         try:
-             await websocket.close()
+            await websocket.close()
         except Exception:
-             pass
+            pass
+
+
+@router.websocket("/session/{session_id}")
+async def session_websocket(
+    websocket: WebSocket, 
+    session_id: str,
+    provider: Annotated[AIProvider, Depends(get_ai_provider)],
+    manager: Annotated[SessionManager, Depends(get_session_manager)],
+    translation_svc: Annotated[TranslationService, Depends(get_translation_service)],
+    emotion_det: Annotated[EmotionDetector, Depends(get_emotion_detector)],
+    vision_analyzer: Annotated[VisionAnalyzer, Depends(get_vision_analyzer)],
+    db: Annotated[SupabaseService, Depends(get_supabase_service)]
+):
+    """
+    Backwards-compatible WebSocket entrypoint under /api/v1/ws/session/{id}.
+    """
+    await session_websocket_core(
+        websocket=websocket,
+        session_id=session_id,
+        provider=provider,
+        manager=manager,
+        translation_svc=translation_svc,
+        emotion_det=emotion_det,
+        vision_analyzer=vision_analyzer,
+        db=db,
+    )

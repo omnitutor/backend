@@ -1,37 +1,49 @@
-# Multi-stage Dockerfile for OmniTutor Backend
-FROM python:3.12-slim AS builder
+# OmniTutor Backend (Playwright + FastAPI) — single stage so Chromium lives in a global path
+FROM python:3.12-slim
 
 WORKDIR /app
 
-# Install system dependencies if needed (e.g., for some genai dependencies)
+ENV PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
+
+# System dependencies required by Chromium (headless in Docker)
 RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential \
+    ca-certificates \
+    libnss3 \
+    libxkbcommon0 \
+    libasound2 \
+    libxrandr2 \
+    libxdamage1 \
+    libxcomposite1 \
+    libxcursor1 \
+    libxi6 \
+    libxss1 \
+    libxtst6 \
+    libglib2.0-0 \
+    libdrm2 \
+    libgbm1 \
+    libpangocairo-1.0-0 \
+    libpango-1.0-0 \
+    libatk1.0-0 \
+    libcairo2 \
+    libdbus-1-3 \
+    libatk-bridge2.0-0 \
+    libatspi2.0-0 \
+    fonts-liberation \
+    wget \
     && rm -rf /var/lib/apt/lists/*
 
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-# Final stage
-FROM python:3.12-slim
+# Install Playwright browsers into /ms-playwright (global, no /root)
+RUN python -m playwright install chromium
 
-WORKDIR /app
+COPY app ./app
 
-# Copy installed packages from builder
-COPY --from=builder /usr/local/lib/python3.12/site-packages /usr/local/lib/python3.12/site-packages
-COPY --from=builder /usr/local/bin /usr/local/bin
-
-# Copy application code
-COPY app/ app/
-
-# Environment variables
-ENV PYTHONDONTWRITEBYTECODE=1
-ENV PYTHONUNBUFFERED=1
 ENV PORT=8080
-
 EXPOSE 8080
-
-# Cloud Run execution user
-RUN useradd -m myuser
-USER myuser
 
 CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8080"]

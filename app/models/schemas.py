@@ -11,7 +11,10 @@ SessionStatus = Literal["pending", "connecting", "knocking", "denied", "restrict
 
 
 class SessionConfig(BaseModel):
-    user_id: UUID
+    # NOTE: Allow arbitrary user identifiers (e.g. 'anonymous' from localStorage)
+    # instead of enforcing a UUID format, so the frontend can start sessions
+    # without first creating a persisted User record.
+    user_id: str
     platform: PlatformType | None = None
     subject: str = Field(..., description="Subject for the tutoring session")
     tutor_name: str | None = None
@@ -20,6 +23,7 @@ class SessionConfig(BaseModel):
     target_language: str | None = None
     enable_vision: bool = False
     voice_preset: str = "Aoede"
+    join_mode: str = "guest"
 
 
 class VisionResult(BaseModel):
@@ -51,3 +55,24 @@ class CreativeSummary(BaseModel):
     title: str
     sections: list[SummarySection]
     audio_recap_url: str | None = None
+
+
+class UserBase(BaseModel):
+    email: str
+    display_name: str | None = None
+    avatar_url: str | None = None
+
+class UserCreate(UserBase):
+    pass
+
+class UserUpdate(BaseModel):
+    email: str | None = None
+    display_name: str | None = None
+    avatar_url: str | None = None
+
+class UserPublic(UserBase):
+    id: UUID
+    created_at: datetime
+
+    class Config:
+        from_attributes = True
